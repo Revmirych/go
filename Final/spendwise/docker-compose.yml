@@ -1,0 +1,143 @@
+# Spendwise — local deployment.
+#
+#   cp .env.example .env   # optional: override the defaults below
+#   docker compose up -d --build
+#   curl http://localhost:8080/ping
+#
+# Services: db (PostgreSQL), redis (report cache), migrate (Goose), auth,
+# ledger (gRPC business service), gateway (public HTTP API).
+
+name: spendwise
+
+x-app: &app
+  image: spendwise:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  environment: &app-env
+    APP_ENV: ${APP_ENV:-local}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    VERSION: ${VERSION:-local}
+    TZ: UTC
+    JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-please}
+    JWT_ISSUER: ${JWT_ISSUER:-spendwise}
+    JWT_TTL: ${JWT_TTL:-1h}
+    DATABASE_URL: ${DATABASE_URL:-postgres://spendwise:spendwise@db:5432/spendwise?sslmode=disable}
+    DB_MAX_CONNS: ${DB_MAX_CONNS:-10}
+    REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+    REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    REDIS_DB: ${REDIS_DB:-0}
+    REPORT_CACHE_TTL: ${REPORT_CACHE_TTL:-5m}
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-spendwise}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-spendwise}
+      POSTGRES_DB: ${POSTGRES_DB:-spendwise}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-spendwise} -d ${POSTGRES_DB:-spendwise}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--loglevel", "warning"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # One-shot schema migration: the ledger starts only after this finishes.
+  migrate:
+    <<: *app
+    command: ["/app/migrate"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  auth:
+    <<: *app
+    command: ["/app/auth"]
+    environment:
+      <<: *app-env
+      GRPC_ADDR: ":50052"
+    ports:
+      - "${GRPC_AUTH_PORT:-50052}:50052"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/app/auth", "-healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  ledger:
+    <<: *app
+    command: ["/app/ledger"]
+    environment:
+      <<: *app-env
+      GRPC_ADDR: ":50051"
+      BULK_WORKERS: ${BULK_WORKERS:-4}
+      BULK_MAX_ITEMS: ${BULK_MAX_ITEMS:-500}
+      CSV_MAX_BYTES: ${CSV_MAX_BYTES:-5242880}
+    ports:
+      - "${GRPC_LEDGER_PORT:-50051}:50051"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/app/ledger", "-healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  gateway:
+    <<: *app
+    command: ["/app/gateway"]
+    environment:
+      <<: *app-env
+      HTTP_ADDR: ":8080"
+      GRPC_LEDGER_ADDR: ledger:50051
+      GRPC_AUTH_ADDR: auth:50052
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-*}
+      OPENAPI_SPEC_PATH: /app/api/openapi.yaml
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      ledger:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  pgdata:
