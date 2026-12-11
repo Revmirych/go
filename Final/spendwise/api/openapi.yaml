@@ -1,0 +1,2623 @@
+# Spendwise API — HTTP gateway contract (OpenAPI 3.0.3).
+#
+# Source of truth for this document is the Go implementation in
+# internal/gateway/httpapi (router.go, dto.go, respond.go, handlers_*.go).
+#
+# Conventions enforced by the code and documented below:
+#   * every money value travels twice: an exact decimal JSON number
+#     (amount/limit/spent/...) and the integer minor units in *_minor (kopecks);
+#   * dates are YYYY-MM-DD, budget periods are YYYY-MM;
+#   * every 4xx/5xx answer is the {"error": {"code", "message", "details"}} envelope.
+
+openapi: 3.0.3
+
+info:
+  title: Spendwise API
+  version: 1.0.0
+  description: |
+    Spendwise HTTP gateway — auth, budgets, transactions and reports.
+
+    HTTP/JSON gateway of Spendwise, a personal spending analytics service.
+    The gateway authenticates the caller, validates the request, calls the
+    ledger/auth gRPC services and maps their results (including gRPC status
+    codes) back to JSON.
+
+    ## Authentication
+    Protected operations expect a JWT access token obtained from
+    `POST /api/auth/login` in the `Authorization: Bearer <token>` header.
+    A missing, malformed or expired token produces `401` with the machine
+    readable code `unauthorized` and a `WWW-Authenticate: Bearer` header.
+    Public operations (`/ping`, `/health`, `/docs`, `/openapi.yaml`,
+    `/api/auth/register`, `/api/auth/login`) override the global security
+    requirement with an empty one.
+
+    ## Money
+    Money is sent and returned twice:
+      * a decimal JSON number with exactly two fraction digits — `amount`,
+        `limit`, `spent`, `remaining`, `total_spent`, ... — for example `1250.75`;
+      * the same value as integer minor units (kopecks) in the sibling
+        `*_minor` field — for example `amount_minor: 125075`.
+
+    Request bodies accept an amount either as a JSON number (`1250.75`) or as a
+    numeric string (`"1250.75"`), so a spreadsheet cell can be forwarded as-is.
+    Values must be positive and must not exceed `1000000000.00`.
+
+    ## Dates and periods
+    Calendar dates use `YYYY-MM-DD`; budget months use `YYYY-MM`. RFC 3339
+    timestamps are accepted where a date is expected and are truncated to the
+    date. A transaction stores the date in `date` on output, while input accepts
+    either `date` or `occurred_at` (both names are aliases of the same field).
+    When a date is omitted on create it defaults to today (UTC); when a budget
+    period is omitted it defaults to the current month.
+
+    ## Errors
+    Every 4xx/5xx response — including 404 for an unknown route and 405 for a
+    wrong method — has the same shape:
+
+    ```json
+    {"error": {"code": "validation_error", "message": "amount: is required", "details": {"amount": "is required"}}}
+    ```
+
+    `code` is one of `validation_error`, `invalid_json`, `invalid_request`,
+    `unauthorized`, `invalid_credentials`, `not_found`, `already_exists`,
+    `budget_exceeded`, `method_not_allowed`, `forbidden`, `rate_limited`,
+    `internal_error`, `unavailable`, `timeout`, `canceled`.
+    `message` is safe to show to an end user; `details` (always string values)
+    carries per-field errors or context such as the offending budget numbers and
+    is omitted when empty.
+
+    A `409` on `POST /api/transactions` with `error.code = "budget_exceeded"`
+    means the monthly category limit would be exceeded: the transaction is
+    **not** written and nothing changes.
+
+    ## Operational details
+    * `X-Request-ID` is echoed on every response (a UUID is generated when the
+      client does not send one) and is the correlation id of the server logs.
+    * CORS pre-flight requests (`OPTIONS`) return `204 No Content` without a
+      body; allowed headers are `Authorization`, `Content-Type`, `X-Request-ID`.
+    * `GET /api/reports/summary` reports the cache state in the `X-Cache`
+      response header (`HIT` or `MISS`).
+    * CSV responses are UTF-8 with a byte-order mark, so Excel and Google Sheets
+      detect the encoding.
+  contact:
+    name: Spendwise maintainers
+    url: https://github.com/spendwise/spendwise
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://localhost:8080
+    description: Local development gateway
+  - url: https://api.spendwise.example.com
+    description: Placeholder public deployment — replace with the real host
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Auth
+    description: |
+      Registration, login and the current-user profile. Register and login are
+      public; `/api/auth/me` requires the bearer token.
+  - name: Budgets
+    description: |
+      Monthly per-category spending limits. Creating a budget is an upsert:
+      `201` when the row is new, `200` when an existing limit was replaced.
+      Budgets are scoped to the authenticated user.
+  - name: Transactions
+    description: |
+      Expenses and incomes, including bulk creation, CSV import/export and the
+      central budget rule: an expense that would push a category above its
+      monthly limit is rejected with `409 budget_exceeded` and is not stored.
+  - name: Reports
+    description: |
+      Aggregated reports for a date range, cached in Redis. The JSON report and
+      the CSV report share the same filters.
+  - name: Meta
+    description: |
+      Liveness, readiness, the interactive documentation and this document.
+
+paths:
+  /ping:
+    get:
+      tags: [Meta]
+      summary: Liveness probe
+      description: |
+        Reports that the gateway process is alive. The handler does not touch
+        PostgreSQL, Redis or the gRPC backends, so it keeps answering `200` while
+        a dependency is down. No authentication is required.
+      operationId: getPing
+      security: []
+      responses:
+        '200':
+          description: The gateway is running.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PingResponse'
+              example:
+                status: ok
+                service: gateway
+                version: 1.4.0
+                time: '2025-03-14T09:21:07.482Z'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /health:
+    get:
+      tags: [Meta]
+      summary: Readiness probe with dependency status
+      description: |
+        Pings the ledger and auth gRPC services and reports each dependency with
+        its latency. Returns `200` with `status: ok` when all dependencies are
+        reachable, and `503` with `status: degraded` otherwise. Unlike other
+        endpoints, the `503` body is a `HealthResponse`, not an error envelope.
+        No authentication is required.
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: All dependencies are reachable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                service: gateway
+                version: 1.4.0
+                dependencies:
+                  - name: ledger
+                    status: ok
+                    latency_ms: 3.42
+                  - name: auth
+                    status: ok
+                    latency_ms: 2.11
+                time: '2025-03-14T09:21:07.482Z'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: |
+            At least one dependency is down. The body is still a `HealthResponse`
+            with `status: degraded` and an `error` on every failing dependency.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: degraded
+                service: gateway
+                version: 1.4.0
+                dependencies:
+                  - name: ledger
+                    status: ok
+                    latency_ms: 2.87
+                  - name: auth
+                    status: down
+                    latency_ms: 2000.15
+                    error: 'rpc error: code = DeadlineExceeded desc = context deadline exceeded'
+                time: '2025-03-14T09:21:07.482Z'
+
+  /docs:
+    get:
+      tags: [Meta]
+      summary: Interactive Swagger UI
+      description: |
+        Returns a static HTML page that loads Swagger UI from a CDN and renders
+        `/openapi.yaml`. Intended for humans; it is public and returns no JSON.
+      operationId: getDocs
+      security: []
+      responses:
+        '200':
+          description: The Swagger UI HTML page.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            text/html:
+              schema:
+                type: string
+              example: '<!DOCTYPE html><html lang="en">…</html>'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /openapi.yaml:
+    get:
+      tags: [Meta]
+      summary: This OpenAPI document
+      description: |
+        Serves the OpenAPI 3.0.3 document from disk (the same file that is
+        published in the repository at `api/openapi.yaml`). When the file is not
+        deployed next to the binary the endpoint answers `404 not_found` with
+        the configured path in `details.path`.
+      operationId: getOpenAPIDocument
+      security: []
+      responses:
+        '200':
+          description: The OpenAPI 3.0.3 document as YAML.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      description: |
+        Registers a new user. The e-mail is trimmed and must contain `@`
+        (at most 254 characters); the password must be 8–72 bytes; the name may
+        be empty and is limited to 100 characters. The password hash is never
+        returned. No authentication is required.
+      operationId: registerUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: anna@example.com
+              password: correct-horse-battery
+              name: Anna Petrova
+      responses:
+        '201':
+          description: The account was created.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+              example:
+                user:
+                  id: 6f1d4f0a-6d1a-4f0e-9c2a-1f6b6d2b8f11
+                  email: anna@example.com
+                  name: Anna Petrova
+                  created_at: '2025-03-01T10:15:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: |
+            An account with this e-mail already exists
+            (`error.code = "already_exists"`).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: already_exists
+                  message: user already exists
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in and obtain a JWT
+      description: |
+        Verifies the credentials and issues a bearer token. `expires_in` is the
+        token lifetime in seconds; `token_type` is always `Bearer`. A wrong
+        e-mail or password returns `401` with `error.code = "invalid_credentials"`
+        and never reveals which of the two was wrong. No authentication is
+        required.
+      operationId: loginUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: anna@example.com
+              password: correct-horse-battery
+      responses:
+        '200':
+          description: Credentials accepted; the token can be used as a bearer token.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+              examples:
+                success:
+                  summary: Successful login
+                  value:
+                    access_token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI2ZjFkNGYwYS02ZDFhLTRmMGUtOWMyYS0xZjZiNmQyYjhmMTEiLCJlbWFpbCI6ImFubmFAZXhhbXBsZS5jb20iLCJleHAiOjE3NDIwMjQwMDB9.tX1n6F0k9J2c8s5r4pQ3bY7wZ1aB2cD3eF4gH5iJ6k'
+                    token_type: Bearer
+                    expires_in: 3600
+                    user:
+                      id: 6f1d4f0a-6d1a-4f0e-9c2a-1f6b6d2b8f11
+                      email: anna@example.com
+                      name: Anna Petrova
+                      created_at: '2025-03-01T10:15:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: |
+            Invalid e-mail/password combination
+            (`error.code = "invalid_credentials"`), or a request that reached the
+            auth service without usable credentials.
+          headers:
+            WWW-Authenticate:
+              $ref: '#/components/headers/WWWAuthenticate'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: invalid_credentials
+                  message: invalid email or password
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user profile
+      description: |
+        Returns the account that owns the presented bearer token. The user is
+        resolved by the auth service from the token subject, so no user id is
+        accepted as a parameter.
+      operationId: getCurrentUser
+      responses:
+        '200':
+          description: The authenticated account.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+              example:
+                user:
+                  id: 6f1d4f0a-6d1a-4f0e-9c2a-1f6b6d2b8f11
+                  email: anna@example.com
+                  name: Anna Petrova
+                  created_at: '2025-03-01T10:15:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/budgets:
+    post:
+      tags: [Budgets]
+      summary: Create or update a monthly budget
+      description: |
+        Upserts the limit of one category for one month. Exactly one of `amount`
+        and `limit` must be present; when both are sent `amount` wins. The period
+        defaults to the current month and the amount must be positive.
+
+        The response status tells the outcome: `201` with `created: true` when a
+        new budget row was inserted, `200` with `created: false` when an existing
+        limit was updated.
+      operationId: upsertBudget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BudgetUpsertRequest'
+            examples:
+              newBudget:
+                summary: Create a limit for groceries
+                value:
+                  category: groceries
+                  period: '2025-03'
+                  amount: 25000
+                  currency: RUB
+              updateBudget:
+                summary: Replace an existing limit (amount as a string)
+                value:
+                  category: groceries
+                  period: '2025-03'
+                  limit: '30000.00'
+      responses:
+        '201':
+          description: 'A new budget was created (`created: true`).'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetUpsertResponse'
+              examples:
+                created:
+                  summary: New budget for March 2025
+                  value:
+                    budget:
+                      id: 1b2c3d4e-5f60-4718-9a0b-1c2d3e4f5a6b
+                      category: groceries
+                      period: '2025-03'
+                      limit: 25000.00
+                      limit_minor: 2500000
+                      spent: 12450.50
+                      spent_minor: 1245050
+                      usage_percent: 49.8
+                      currency: RUB
+                      created_at: '2025-03-01T10:20:00Z'
+                      updated_at: '2025-03-14T09:00:00Z'
+                    created: true
+        '200':
+          description: 'An existing budget was updated (`created: false`).'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetUpsertResponse'
+              examples:
+                updated:
+                  summary: Existing limit replaced
+                  value:
+                    budget:
+                      id: 1b2c3d4e-5f60-4718-9a0b-1c2d3e4f5a6b
+                      category: groceries
+                      period: '2025-03'
+                      limit: 30000.00
+                      limit_minor: 3000000
+                      spent: 12450.50
+                      spent_minor: 1245050
+                      usage_percent: 41.5
+                      currency: RUB
+                      created_at: '2025-03-01T10:20:00Z'
+                      updated_at: '2025-03-14T09:31:44Z'
+                    created: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    get:
+      tags: [Budgets]
+      summary: List budgets of a month
+      description: |
+        Returns every budget of the authenticated user for the requested month,
+        or for the current month when `period` is omitted. The response echoes the
+        effective period in `period`. Each budget also carries the spending that
+        has been accumulated against it in that month (`spent`/`spent_minor`) and
+        `usage_percent`.
+      operationId: listBudgets
+      parameters:
+        - $ref: '#/components/parameters/PeriodQuery'
+      responses:
+        '200':
+          description: The budgets of the month (an empty `items` array when none exist).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetList'
+              example:
+                period: '2025-03'
+                items:
+                  - id: 1b2c3d4e-5f60-4718-9a0b-1c2d3e4f5a6b
+                    category: groceries
+                    period: '2025-03'
+                    limit: 25000.00
+                    limit_minor: 2500000
+                    spent: 12450.50
+                    spent_minor: 1245050
+                    usage_percent: 49.8
+                    currency: RUB
+                    created_at: '2025-03-01T10:20:00Z'
+                    updated_at: '2025-03-14T09:00:00Z'
+                  - id: 2c3d4e5f-6071-4829-8a1b-2c3d4e5f6a7b
+                    category: transport
+                    period: '2025-03'
+                    limit: 8000.00
+                    limit_minor: 800000
+                    spent: 8120.00
+                    spent_minor: 812000
+                    usage_percent: 101.5
+                    currency: RUB
+                    created_at: '2025-03-01T10:21:00Z'
+                    updated_at: '2025-03-12T18:02:10Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/budgets/{category}:
+    get:
+      tags: [Budgets]
+      summary: Get one budget
+      description: |
+        Looks the category up in the budgets of the requested month (the current
+        month by default) and returns `404 not_found` with `details.category` and
+        `details.period` when it does not exist. The category match is exact and
+        case-sensitive.
+      operationId: getBudget
+      parameters:
+        - $ref: '#/components/parameters/PathCategory'
+        - $ref: '#/components/parameters/PeriodQuery'
+      responses:
+        '200':
+          description: The requested budget.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetEnvelope'
+              example:
+                budget:
+                  id: 1b2c3d4e-5f60-4718-9a0b-1c2d3e4f5a6b
+                  category: groceries
+                  period: '2025-03'
+                  limit: 25000.00
+                  limit_minor: 2500000
+                  spent: 12450.50
+                  spent_minor: 1245050
+                  usage_percent: 49.8
+                  currency: RUB
+                  created_at: '2025-03-01T10:20:00Z'
+                  updated_at: '2025-03-14T09:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No budget exists for this category in the requested month.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: not_found
+                  message: budget does not exist
+                  details:
+                    category: groceries
+                    period: '2025-03'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    delete:
+      tags: [Budgets]
+      summary: Delete a budget
+      description: |
+        Removes the budget of one category for one month (the current month by
+        default) and invalidates the cached report of the user. Answers `204`
+        without a body on success and `404 not_found` when no such budget exists.
+      operationId: deleteBudget
+      parameters:
+        - $ref: '#/components/parameters/PathCategory'
+        - $ref: '#/components/parameters/PeriodQuery'
+      responses:
+        '204':
+          description: The budget was deleted; there is no response body.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions:
+    post:
+      tags: [Transactions]
+      summary: Create a transaction
+      description: |
+        Stores one expense or income after applying the budget rule. `amount` and
+        `category` are required; `kind` defaults to `expense`, `currency` to
+        `RUB`, `source` to `api`, and the date to today (UTC). `amount` may be a
+        JSON number or a numeric string.
+
+        Expenses are checked against the monthly budget of their category and
+        month. When the new amount would push the spending strictly above the
+        limit, nothing is written and the request fails with `409` and
+        `error.code = "budget_exceeded"`; `error.details` carries `category`,
+        `limit`, `spent`, `requested` and their `*_minor` counterparts so the
+        client can render a precise message. Spending exactly the limit is
+        allowed. Incomes are never budget-checked and return an empty
+        `budget_status` (`has_budget: false`, all amounts `0`).
+
+        The `budget_status` of a successful response reports the state of the
+        category budget *after* the write; `exceeded` can therefore be `true`
+        only for legacy data, because the rule above prevents it.
+      operationId: createTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTransactionRequest'
+            examples:
+              expense:
+                summary: Expense in an existing budget category
+                value:
+                  amount: 1250.75
+                  category: groceries
+                  description: Weekly grocery run
+                  date: '2025-03-14'
+                  kind: expense
+                  currency: RUB
+                  source: sheets
+              income:
+                summary: Income (the amount may also be a string)
+                value:
+                  amount: '85000.00'
+                  category: salary
+                  description: March salary
+                  occurred_at: '2025-03-10'
+                  kind: income
+      responses:
+        '201':
+          description: The transaction was stored.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateTransactionResponse'
+              examples:
+                created:
+                  summary: Expense accepted by the budget rule
+                  value:
+                    transaction:
+                      id: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                      kind: expense
+                      amount: 1250.75
+                      amount_minor: 125075
+                      currency: RUB
+                      category: groceries
+                      description: Weekly grocery run
+                      date: '2025-03-14'
+                      source: sheets
+                      created_at: '2025-03-14T09:21:07Z'
+                    budget_status:
+                      has_budget: true
+                      limit: 25000.00
+                      limit_minor: 2500000
+                      spent: 13701.25
+                      spent_minor: 1370125
+                      usage_percent: 54.81
+                      exceeded: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: |
+            The monthly category limit would be exceeded; no row was written
+            (`error.code = "budget_exceeded"`). `error.details` contains
+            `category`, `limit`, `spent`, `requested` (decimal strings) and
+            `limit_minor`, `spent_minor`, `amount_minor` (integer strings).
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                budgetExceeded:
+                  summary: The transaction would break the groceries limit
+                  value:
+                    error:
+                      code: budget_exceeded
+                      message: 'budget exceeded for category "groceries": limit 25000.00, already spent 24500.00, requested 1250.75'
+                      details:
+                        category: groceries
+                        limit: '25000.00'
+                        spent: '24500.00'
+                        requested: '1250.75'
+                        limit_minor: '2500000'
+                        spent_minor: '2450000'
+                        amount_minor: '125075'
+                alreadyExists:
+                  summary: Another upstream conflict (already_exists) also maps to 409
+                  value:
+                    error:
+                      code: already_exists
+                      message: record already exists
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    get:
+      tags: [Transactions]
+      summary: List transactions
+      description: |
+        Returns one page of the authenticated user's transactions, newest first,
+        optionally filtered by date range, category and kind. `total` is the
+        number of matching rows, not the size of the page. `limit` defaults to
+        50 and may not exceed 500; `offset` defaults to 0. When both `from` and
+        `to` are sent, `from` must not be later than `to`.
+      operationId: listTransactions
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/CategoryQuery'
+        - $ref: '#/components/parameters/KindQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/OffsetQuery'
+      responses:
+        '200':
+          description: A page of transactions.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionList'
+              example:
+                items:
+                  - id: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                    kind: expense
+                    amount: 1250.75
+                    amount_minor: 125075
+                    currency: RUB
+                    category: groceries
+                    description: Weekly grocery run
+                    date: '2025-03-14'
+                    source: sheets
+                    created_at: '2025-03-14T09:21:07Z'
+                  - id: 8b7c6d5e-4f3a-4b2c-9d1e-0f9a8b7c6d5e
+                    kind: income
+                    amount: 85000.00
+                    amount_minor: 8500000
+                    currency: RUB
+                    category: salary
+                    description: March salary
+                    date: '2025-03-10'
+                    source: api
+                    created_at: '2025-03-10T08:00:00Z'
+                total: 128
+                limit: 50
+                offset: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions/bulk:
+    post:
+      tags: [Transactions]
+      summary: Create transactions in bulk
+      description: |
+        Creates up to 500 transactions in one request. All items are validated
+        before any write: if a single item is malformed the whole request fails
+        with `400 validation_error` and `details` keys of the form
+        `items[<index>].<field>` (for example `items[0].amount`).
+
+        When the request is valid, every item is processed independently and the
+        budget rule is applied per item. `200` is returned even when some items
+        are rejected; the counters `total`, `accepted`, `rejected` and the
+        per-item results describe the outcome. A rejected item has
+        `status: "rejected"` and a `code` such as `budget_exceeded`, and it was
+        not written. The `source` field of an item is ignored and stored as
+        `api`.
+      operationId: bulkCreateTransactions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkRequest'
+            example:
+              items:
+                - amount: 1250.75
+                  category: groceries
+                  description: Weekly grocery run
+                  date: '2025-03-14'
+                  kind: expense
+                - amount: 480.00
+                  category: transport
+                  description: Metro top-up
+                  date: '2025-03-14'
+      responses:
+        '200':
+          description: The batch was processed; inspect `accepted`/`rejected` and `items`.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkResponse'
+              example:
+                total: 2
+                accepted: 1
+                rejected: 1
+                items:
+                  - index: 0
+                    status: created
+                    transaction:
+                      id: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                      kind: expense
+                      amount: 1250.75
+                      amount_minor: 125075
+                      currency: RUB
+                      category: groceries
+                      description: Weekly grocery run
+                      date: '2025-03-14'
+                      source: api
+                      created_at: '2025-03-14T09:21:07Z'
+                    budget_status:
+                      has_budget: true
+                      limit: 25000.00
+                      limit_minor: 2500000
+                      spent: 13701.25
+                      spent_minor: 1370125
+                      usage_percent: 54.81
+                      exceeded: false
+                  - index: 1
+                    status: rejected
+                    budget_status:
+                      has_budget: false
+                      limit: 0.00
+                      limit_minor: 0
+                      spent: 0.00
+                      spent_minor: 0
+                      usage_percent: 0
+                      exceeded: false
+                    code: budget_exceeded
+                    message: 'budget exceeded for category "transport": limit 8000.00, already spent 7900.00, requested 480.00'
+        '400':
+          description: |
+            The batch is empty, contains more than 500 items, or at least one
+            item failed validation; no item was written. `error.details` keys look
+            like `items[0].amount`.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                malformedItem:
+                  summary: Item 0 has a missing amount
+                  value:
+                    error:
+                      code: validation_error
+                      message: 'items[0].amount: is required; items[1].category: is required'
+                      details:
+                        items[0].amount: is required
+                        items[1].category: is required
+                tooManyItems:
+                  summary: More than 500 items
+                  value:
+                    error:
+                      code: validation_error
+                      message: 'items: must not contain more than 500 items'
+                      details:
+                        items: must not contain more than 500 items
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions/import:
+    post:
+      tags: [Transactions]
+      summary: Import transactions from CSV
+      description: |
+        Imports transactions from a CSV document and applies the budget rule to
+        every row. The body is either a raw CSV document (`Content-Type:
+        text/csv` or anything that is not multipart) or a `multipart/form-data`
+        upload with the document in the `file` field. The body is limited to
+        5 MiB and 5000 data rows.
+
+        The header row is optional: when the first row contains at least two
+        recognised names, the columns are matched by name (`date`/`occurred_at`,
+        `category`, `amount`/`sum`, `description`/`comment`, `kind`/`type`, plus
+        Russian aliases); otherwise the fixed order `date, category, amount,
+        description, kind` is assumed. Delimiters `,`, `;` and tab are detected
+        automatically, and amounts may use bank-export decorations such as
+        `1 250,75 ₽`.
+
+        Invalid rows are skipped and reported in `errors` (at most the first 50),
+        while the counters describe the whole document. With `dry_run=true`
+        nothing is written: rows are validated only. The endpoint answers `200`
+        even when individual rows fail.
+      operationId: importTransactionsCSV
+      parameters:
+        - $ref: '#/components/parameters/DryRunQuery'
+      requestBody:
+        required: true
+        description: |
+          Either the raw CSV text or a multipart form with a `file` field.
+          An empty body is rejected with `400 invalid_request`.
+        content:
+          text/csv:
+            schema:
+              type: string
+            example: |
+              date,category,amount,description,kind
+              2025-03-01,groceries,1250.75,Weekly grocery run,expense
+              2025-03-02,transport,480.00,Metro top-up,expense
+              2025-03-10,salary,85000.00,March salary,income
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The CSV document (maximum 5 MiB).
+      responses:
+        '200':
+          description: The import finished; inspect `imported`/`failed` and `errors`.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResponse'
+              examples:
+                dryRun:
+                  summary: Validation only
+                  value:
+                    total: 3
+                    imported: 3
+                    failed: 0
+                    dry_run: true
+                    errors: []
+                partial:
+                  summary: Two rows imported, one rejected by the budget rule
+                  value:
+                    total: 3
+                    imported: 2
+                    failed: 1
+                    dry_run: false
+                    errors:
+                      - line: 4
+                        message: 'budget exceeded for category "groceries": limit 2500.00, already spent 2450.00, requested 1250.75'
+                        raw: 2025-03-14,groceries,1250.75,Weekly grocery run,expense
+        '400':
+          description: |
+            The body is missing, not valid CSV, too large or has too many rows.
+            A body/content-type problem uses `invalid_request`; a document the
+            ledger rejects uses `validation_error`.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                missingBody:
+                  summary: No CSV document was sent
+                  value:
+                    error:
+                      code: invalid_request
+                      message: request body with a CSV document is required
+                missingFileField:
+                  summary: Multipart body without the file field
+                  value:
+                    error:
+                      code: invalid_request
+                      message: 'multipart body must contain a "file" field with the CSV document'
+                ledgerRejected:
+                  summary: The document itself is not acceptable
+                  value:
+                    error:
+                      code: validation_error
+                      message: 'file: must not contain more than 5000 rows'
+                      details:
+                        field: file
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions/export.csv:
+    get:
+      tags: [Transactions]
+      summary: Export transactions as CSV
+      description: |
+        Renders the matching transactions as a UTF-8 CSV attachment with the
+        columns `date,category,kind,amount,description`. Filters are optional and
+        identical to `GET /api/transactions`, except that pagination does not
+        apply: every matching row is exported. Amounts are decimal strings with
+        two fraction digits.
+
+        The filename depends on the filters, for example
+        `transactions_2025-03-01_2025-03-31.csv`, and the number of data rows is
+        returned in `X-Row-Count`.
+      operationId: exportTransactionsCSV
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/CategoryQuery'
+        - $ref: '#/components/parameters/KindQuery'
+      responses:
+        '200':
+          description: The CSV document as a download.
+          headers:
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            X-Row-Count:
+              $ref: '#/components/headers/XRowCount'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                date,category,kind,amount,description
+                2025-03-14,groceries,expense,1250.75,Weekly grocery run
+                2025-03-10,salary,income,85000.00,March salary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/reports/summary:
+    get:
+      tags: [Reports]
+      summary: Report of a period
+      description: |
+        Aggregates expenses and incomes of the authenticated user between `from`
+        and `to` (both inclusive and required) and compares spending with the
+        budgets of the months in that range. For a multi-month range the monthly
+        limits of a category are summed, so a quarterly report compares real
+        spending with the quarterly budget.
+
+        The report is cached in Redis. `X-Cache` reports whether this response
+        was served from the cache (`HIT`) or recomputed (`MISS`); the `cached`
+        field of the body carries the same fact. Send `refresh=true` to bypass
+        the cache and recompute. Writes through the gateway invalidate the cached
+        report of the user.
+
+        The `budget` block sums only categories that actually have a limit, so
+        `budget.usage_percent` is the share of the budgeted money that was spent.
+        `categories` is sorted by `spent` descending and includes categories that
+        have a budget but no spending in the range.
+      operationId: getSummary
+      parameters:
+        - $ref: '#/components/parameters/FromRequired'
+        - $ref: '#/components/parameters/ToRequired'
+        - $ref: '#/components/parameters/RefreshQuery'
+      responses:
+        '200':
+          description: The aggregated report (cache hit in this example).
+          headers:
+            X-Cache:
+              $ref: '#/components/headers/XCache'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Summary'
+              examples:
+                cacheHit:
+                  summary: March 2025 report served from the Redis cache
+                  value:
+                    from: '2025-03-01'
+                    to: '2025-03-31'
+                    currency: RUB
+                    total_spent: 24890.75
+                    total_spent_minor: 2489075
+                    total_income: 85000.00
+                    total_income_minor: 8500000
+                    net: 60109.25
+                    net_minor: 6010925
+                    budget:
+                      limit: 39000.00
+                      limit_minor: 3900000
+                      spent: 24890.75
+                      spent_minor: 2489075
+                      usage_percent: 63.82
+                    categories:
+                      - category: groceries
+                        spent: 12450.50
+                        spent_minor: 1245050
+                        limit: 25000.00
+                        limit_minor: 2500000
+                        remaining: 12549.50
+                        remaining_minor: 1254950
+                        usage_percent: 49.8
+                        exceeded: false
+                        transactions_count: 14
+                      - category: transport
+                        spent: 8120.00
+                        spent_minor: 812000
+                        limit: 8000.00
+                        limit_minor: 800000
+                        remaining: -120.00
+                        remaining_minor: -12000
+                        usage_percent: 101.5
+                        exceeded: true
+                        transactions_count: 9
+                      - category: entertainment
+                        spent: 4320.25
+                        spent_minor: 432025
+                        limit: 6000.00
+                        limit_minor: 600000
+                        remaining: 1679.75
+                        remaining_minor: 167975
+                        usage_percent: 72
+                        exceeded: false
+                        transactions_count: 5
+                    transactions_count: 28
+                    generated_at: '2025-03-14T09:20:00Z'
+                    cached: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/reports/summary.csv:
+    get:
+      tags: [Reports]
+      summary: Report of a period as CSV
+      description: |
+        Renders the category part of the report as a UTF-8 CSV attachment for
+        Google Sheets. The filters and the cache semantics are the same as for
+        `GET /api/reports/summary`, including the `X-Cache` header.
+
+        Columns: `category,spent,limit,remaining,usage_percent,exceeded,transactions_count`.
+        The last row is a `TOTAL` row: `spent` is the total spent in the period,
+        `limit` the summed budget, `remaining` the difference, `exceeded` is true
+        when a budget exists and spending is above it, and `transactions_count`
+        is the number of transactions in the whole period. Amounts are decimal
+        strings with two fraction digits, `usage_percent` has two decimals, and
+        `exceeded` is rendered as `true`/`false`.
+      operationId: getSummaryCSV
+      parameters:
+        - $ref: '#/components/parameters/FromRequired'
+        - $ref: '#/components/parameters/ToRequired'
+        - $ref: '#/components/parameters/RefreshQuery'
+      responses:
+        '200':
+          description: The CSV document as a download.
+          headers:
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            X-Cache:
+              $ref: '#/components/headers/XCache'
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                category,spent,limit,remaining,usage_percent,exceeded,transactions_count
+                groceries,12450.50,25000.00,12549.50,49.80,false,14
+                transport,8120.00,8000.00,-120.00,101.50,true,9
+                entertainment,4320.25,6000.00,1679.75,72.00,false,5
+                TOTAL,24890.75,39000.00,14109.25,63.82,false,28
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT access token issued by `POST /api/auth/login`. Send it as
+        `Authorization: Bearer <access_token>`. The token carries the user id and
+        e-mail and expires after `expires_in` seconds.
+
+  headers:
+    XRequestID:
+      description: |
+        Correlation id of the request. The gateway echoes the client value or
+        generates a UUID when `X-Request-ID` was not sent.
+      schema:
+        type: string
+        format: uuid
+      example: 7c1f0d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f
+    XCache:
+      description: |
+        `HIT` when the report was served from the Redis cache, `MISS` when it was
+        recomputed (or when `refresh=true` forced a recomputation).
+      schema:
+        type: string
+        enum: [HIT, MISS]
+      example: HIT
+    XRowCount:
+      description: Number of data rows in the CSV document (the header is not counted).
+      schema:
+        type: integer
+        format: int32
+      example: 128
+    ContentDisposition:
+      description: |
+        Attachment declaration with the suggested filename, for example
+        `attachment; filename="transactions_2025-03-01_2025-03-31.csv"`.
+      schema:
+        type: string
+      example: 'attachment; filename="transactions_2025-03-01_2025-03-31.csv"'
+    WWWAuthenticate:
+      description: |
+        Authentication challenge. `Bearer realm="spendwise"` for a missing header,
+        `Bearer realm="spendwise", error="invalid_token"` for an invalid or
+        expired token.
+      schema:
+        type: string
+      example: 'Bearer realm="spendwise"'
+
+  parameters:
+    PeriodQuery:
+      name: period
+      in: query
+      required: false
+      description: |
+        Month as `YYYY-MM`. Defaults to the current month (UTC) when omitted or
+        empty. The response always reports the effective month.
+      schema:
+        type: string
+        pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+      example: '2025-03'
+    FromQuery:
+      name: from
+      in: query
+      required: false
+      description: |
+        Inclusive lower bound of the date range as `YYYY-MM-DD`. RFC 3339
+        timestamps are accepted and truncated to their date. Must be between
+        2000-01-01 and 2100-12-31.
+      schema:
+        type: string
+        format: date
+      example: '2025-03-01'
+    ToQuery:
+      name: to
+      in: query
+      required: false
+      description: |
+        Inclusive upper bound of the date range as `YYYY-MM-DD`. Must not be
+        earlier than `from` when both are sent.
+      schema:
+        type: string
+        format: date
+      example: '2025-03-31'
+    FromRequired:
+      name: from
+      in: query
+      required: true
+      description: |
+        Inclusive first day of the reported range as `YYYY-MM-DD`. Required by
+        report endpoints.
+      schema:
+        type: string
+        format: date
+      example: '2025-03-01'
+    ToRequired:
+      name: to
+      in: query
+      required: true
+      description: |
+        Inclusive last day of the reported range as `YYYY-MM-DD`. Required by
+        report endpoints.
+      schema:
+        type: string
+        format: date
+      example: '2025-03-31'
+    CategoryQuery:
+      name: category
+      in: query
+      required: false
+      description: Exact category match (case-sensitive, 1–64 characters).
+      schema:
+        type: string
+        maxLength: 64
+      example: groceries
+    KindQuery:
+      name: kind
+      in: query
+      required: false
+      description: Restrict the result to expenses or to incomes.
+      schema:
+        type: string
+        enum: [expense, income]
+      example: expense
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Maximum number of transactions in the page. Defaults to 50; values above
+        500 are rejected.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 500
+        default: 50
+      example: 50
+    OffsetQuery:
+      name: offset
+      in: query
+      required: false
+      description: Number of matching transactions to skip. Defaults to 0.
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+        default: 0
+      example: 0
+    PathCategory:
+      name: category
+      in: path
+      required: true
+      description: |
+        Budget category exactly as it was created (case-sensitive). Spaces and
+        non-ASCII characters must be percent-encoded in the URL.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+      example: groceries
+    DryRunQuery:
+      name: dry_run
+      in: query
+      required: false
+      description: |
+        When true, rows are validated but nothing is written; the response has
+        `dry_run: true` and reports what would have been imported. Accepted
+        spellings: `1`, `true`, `yes`, `on` / `0`, `false`, `no`, `off`.
+      schema:
+        type: boolean
+        default: false
+      example: true
+    RefreshQuery:
+      name: refresh
+      in: query
+      required: false
+      description: |
+        When true, bypasses the Redis cache and recomputes the report; the
+        response then reports `X-Cache: MISS` and `cached: false`.
+      schema:
+        type: boolean
+        default: false
+      example: false
+
+  responses:
+    BadRequest:
+      description: |
+        The JSON body, a query parameter or a path parameter is invalid. The code
+        is `validation_error` for field errors (`error.details` maps every
+        offending field to its message), `invalid_json` for a body that cannot be
+        decoded, and `invalid_request` for a missing or unreadable body of a
+        non-JSON endpoint.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            validationError:
+              summary: Two fields are invalid
+              value:
+                error:
+                  code: validation_error
+                  message: 'amount: is required; category: is required'
+                  details:
+                    amount: is required
+                    category: is required
+            invalidJson:
+              summary: Malformed JSON body
+              value:
+                error:
+                  code: invalid_json
+                  message: 'invalid JSON body: unexpected EOF'
+            invalidPeriod:
+              summary: A query parameter does not match its format
+              value:
+                error:
+                  code: validation_error
+                  message: 'period: must be formatted as YYYY-MM'
+                  details:
+                    period: must be formatted as YYYY-MM
+    Unauthorized:
+      description: |
+        The `Authorization` header is missing, does not use the `Bearer` scheme,
+        or the token is invalid/expired (`error.code = "unauthorized"`). The
+        response carries a `WWW-Authenticate` challenge.
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            missingHeader:
+              summary: No Authorization header
+              value:
+                error:
+                  code: unauthorized
+                  message: authorization header is missing
+                  details:
+                    header: Authorization
+            invalidToken:
+              summary: Expired or malformed token
+              value:
+                error:
+                  code: unauthorized
+                  message: token is invalid or expired
+            wrongScheme:
+              summary: Header does not use the Bearer scheme
+              value:
+                error:
+                  code: unauthorized
+                  message: authorization header must use the Bearer scheme
+    Forbidden:
+      description: |
+        The caller is authenticated but may not perform the operation
+        (`error.code = "forbidden"`). The current endpoints only operate on the
+        caller's own data, so this is a defence-in-depth response.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: forbidden
+              message: permission denied
+    NotFound:
+      description: |
+        The resource does not exist, or the route is unknown
+        (`error.code = "not_found"`). `error.details` may identify the missing
+        resource, for example `category` and `period` for a budget, or `path`
+        when the OpenAPI document is not deployed with the binary.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            budgetNotFound:
+              summary: No budget for this category/month
+              value:
+                error:
+                  code: not_found
+                  message: budget does not exist
+                  details:
+                    category: groceries
+                    period: '2025-03'
+            unknownRoute:
+              summary: The route does not exist
+              value:
+                error:
+                  code: not_found
+                  message: route GET /api/unknown does not exist
+            openapiNotDeployed:
+              summary: The spec file is missing next to the binary
+              value:
+                error:
+                  code: not_found
+                  message: the OpenAPI document is not deployed with this binary
+                  details:
+                    path: api/openapi.yaml
+    Conflict:
+      description: |
+        A conflicting state: `error.code = "already_exists"` when the resource is
+        taken (for example the e-mail of a new account) and
+        `error.code = "budget_exceeded"` when the monthly category limit would be
+        exceeded — the transaction is then not written and nothing changes.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            alreadyExists:
+              summary: The account already exists
+              value:
+                error:
+                  code: already_exists
+                  message: user already exists
+            budgetExceeded:
+              summary: The expense would break the category limit
+              value:
+                error:
+                  code: budget_exceeded
+                  message: 'budget exceeded for category "groceries": limit 25000.00, already spent 24500.00, requested 1250.75'
+                  details:
+                    category: groceries
+                    limit: '25000.00'
+                    spent: '24500.00'
+                    requested: '1250.75'
+                    limit_minor: '2500000'
+                    spent_minor: '2450000'
+                    amount_minor: '125075'
+    MethodNotAllowed:
+      description: |
+        The path exists but the HTTP method is not allowed
+        (`error.code = "method_not_allowed"`). The `Allow` header lists the
+        supported methods, and `OPTIONS` never fails (it returns `204`).
+      headers:
+        Allow:
+          description: Comma separated list of the methods this path supports.
+          schema:
+            type: string
+          example: 'GET, POST'
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: method_not_allowed
+              message: method PUT is not allowed for /api/budgets
+    TooManyRequests:
+      description: |
+        The upstream service reported resource exhaustion, for example too many
+        attempts (`error.code = "rate_limited"`).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: rate_limited
+              message: too many requests
+    InternalError:
+      description: |
+        An unexpected server or upstream failure (`error.code = "internal_error"`).
+        The message is intentionally generic; the details are in the server logs
+        under `X-Request-ID`.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: internal_error
+              message: internal error
+    ServiceUnavailable:
+      description: |
+        A gRPC dependency (ledger or auth) is unavailable
+        (`error.code = "unavailable"`). The request can be retried later.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: unavailable
+              message: ledger service is unavailable
+
+  schemas:
+    Money:
+      type: number
+      description: |
+        Exact decimal amount with two fraction digits, serialised as a JSON
+        number (never a string). The integer minor-unit (kopecks) value is always
+        available in the sibling `*_minor` field of the same object.
+      example: 1250.75
+
+    MoneyInput:
+      description: |
+        Amount accepted both as a JSON number (`1250.75`) and as a numeric string
+        (`"1250.75"`). Zero to two fraction digits; must be positive and at most
+        `1000000000.00`. Exponent notation, group separators and currency
+        symbols are rejected.
+      oneOf:
+        - type: number
+          minimum: 0.01
+          maximum: 1000000000
+          example: 1250.75
+        - type: string
+          pattern: '^\d{1,10}(\.\d{1,2})?$'
+          example: '1250.75'
+
+    User:
+      type: object
+      description: Public representation of an account; the password hash is never returned.
+      required: [id, email, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Account identifier (also the JWT subject).
+          example: 6f1d4f0a-6d1a-4f0e-9c2a-1f6b6d2b8f11
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: Normalised (lower-case, trimmed) e-mail address.
+          example: anna@example.com
+        name:
+          type: string
+          maxLength: 100
+          description: Display name; may be empty.
+          example: Anna Petrova
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Registration timestamp in UTC. Omitted from the JSON object when the
+            auth service does not report it.
+          example: '2025-03-01T10:15:00Z'
+
+    UserEnvelope:
+      type: object
+      description: Single-user wrapper shared by register and `/api/auth/me`.
+      required: [user]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+
+    RegisterRequest:
+      type: object
+      description: Body of `POST /api/auth/register`.
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: |
+            Trimmed before validation; must contain `@` and be at most 254
+            characters long.
+          example: anna@example.com
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+          description: Plain-text password, 8–72 bytes; stored only as a hash.
+          example: correct-horse-battery
+        name:
+          type: string
+          maxLength: 100
+          description: Optional display name, trimmed.
+          example: Anna Petrova
+
+    LoginRequest:
+      type: object
+      description: Body of `POST /api/auth/login`.
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Account e-mail.
+          example: anna@example.com
+        password:
+          type: string
+          format: password
+          description: Plain-text password.
+          example: correct-horse-battery
+
+    LoginResponse:
+      type: object
+      description: Successful login result.
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+          description: 'JWT to send as `Authorization: Bearer <token>`.'
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI2ZjFkNGYwYSJ9.5xQ2m8n0p1r3s4t6u7v8w9x0y1z2
+        token_type:
+          type: string
+          description: Always `Bearer`.
+          example: Bearer
+        expires_in:
+          type: integer
+          format: int64
+          description: Token lifetime in seconds.
+          example: 3600
+        user:
+          $ref: '#/components/schemas/User'
+
+    Budget:
+      type: object
+      description: |
+        A monthly spending limit of one category together with the spending
+        accumulated against it in that month.
+      required:
+        - id
+        - category
+        - period
+        - limit
+        - limit_minor
+        - spent
+        - spent_minor
+        - usage_percent
+        - currency
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Budget identifier.
+          example: 1b2c3d4e-5f60-4718-9a0b-1c2d3e4f5a6b
+        category:
+          type: string
+          maxLength: 64
+          description: Category the limit applies to; exact and case-sensitive.
+          example: groceries
+        period:
+          type: string
+          pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+          description: Budget month as `YYYY-MM`.
+          example: '2025-03'
+        limit:
+          $ref: '#/components/schemas/Money'
+        limit_minor:
+          type: integer
+          format: int64
+          description: The limit in minor units (kopecks).
+          example: 2500000
+        spent:
+          $ref: '#/components/schemas/Money'
+        spent_minor:
+          type: integer
+          format: int64
+          description: Spending of the month in minor units (kopecks).
+          example: 1245050
+        usage_percent:
+          type: number
+          format: double
+          description: Share of the limit already spent, in percent (`spent/limit*100`); `0` when the limit is 0.
+          example: 49.8
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: ISO-4217 currency code; defaults to `RUB`.
+          example: RUB
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Creation timestamp; omitted when unknown.
+          example: '2025-03-01T10:20:00Z'
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Last modification timestamp; omitted when unknown.
+          example: '2025-03-14T09:00:00Z'
+
+    BudgetEnvelope:
+      type: object
+      description: Single-budget wrapper used by `GET /api/budgets/{category}`.
+      required: [budget]
+      properties:
+        budget:
+          $ref: '#/components/schemas/Budget'
+
+    BudgetUpsertResponse:
+      type: object
+      description: |
+        Result of the budget upsert. `created` is `true` when a new row was
+        inserted (HTTP `201`) and `false` when an existing limit was replaced
+        (HTTP `200`).
+      required: [budget, created]
+      properties:
+        budget:
+          $ref: '#/components/schemas/Budget'
+        created:
+          type: boolean
+          example: true
+
+    BudgetList:
+      type: object
+      description: Budgets of one month.
+      required: [period, items]
+      properties:
+        period:
+          type: string
+          pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+          description: |
+            The effective month: the requested `period`, or the current month
+            when the request omitted it.
+          example: '2025-03'
+        items:
+          type: array
+          description: Budgets of the month; empty when none exist.
+          items:
+            $ref: '#/components/schemas/Budget'
+
+    BudgetUpsertRequest:
+      type: object
+      description: |
+        Body of `POST /api/budgets`. Provide the limit either as `amount` or as
+        `limit`; when both are present `amount` wins. `period` defaults to the
+        current month and `currency` to `RUB`.
+      required: [category]
+      properties:
+        category:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Category to limit; leading/trailing spaces are trimmed.
+          example: groceries
+        period:
+          type: string
+          pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+          description: Month as `YYYY-MM`; the current month when omitted.
+          example: '2025-03'
+        amount:
+          $ref: '#/components/schemas/MoneyInput'
+        limit:
+          $ref: '#/components/schemas/MoneyInput'
+        currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+          description: ISO-4217 currency code; upper-cased by the server. Defaults to `RUB`.
+          example: RUB
+
+    Transaction:
+      type: object
+      description: A single stored money movement.
+      required:
+        - id
+        - kind
+        - amount
+        - amount_minor
+        - currency
+        - category
+        - description
+        - date
+        - source
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Transaction identifier.
+          example: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+        kind:
+          type: string
+          enum: [expense, income]
+          description: |
+            `expense` reduces the budget of its category, `income` never does.
+          example: expense
+        amount:
+          $ref: '#/components/schemas/Money'
+        amount_minor:
+          type: integer
+          format: int64
+          description: Amount in minor units (kopecks); always positive.
+          example: 125075
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: ISO-4217 currency code.
+          example: RUB
+        category:
+          type: string
+          maxLength: 64
+          description: Spending category, exact and case-sensitive.
+          example: groceries
+        description:
+          type: string
+          maxLength: 255
+          description: Free-text note; an empty string when none was given.
+          example: Weekly grocery run
+        date:
+          type: string
+          format: date
+          description: |
+            The day the money moved (`YYYY-MM-DD`). It is the `occurred_at` value
+            of the domain model, exposed under the shorter name.
+          example: '2025-03-14'
+        source:
+          type: string
+          enum: [api, sheets, csv]
+          description: |
+            Where the record came from: `api` (direct call), `sheets`
+            (Google Sheets integration) or `csv` (bulk import).
+          example: sheets
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Storage timestamp; omitted when unknown.
+          example: '2025-03-14T09:21:07Z'
+
+    TransactionEnvelope:
+      type: object
+      description: Single-transaction wrapper.
+      required: [transaction]
+      properties:
+        transaction:
+          $ref: '#/components/schemas/Transaction'
+
+    BudgetStatus:
+      type: object
+      description: |
+        State of the category budget immediately after a write. When the category
+        has no budget for the month — or the transaction is an income —
+        `has_budget` is `false` and every amount is `0`.
+      required:
+        - has_budget
+        - limit
+        - limit_minor
+        - spent
+        - spent_minor
+        - usage_percent
+        - exceeded
+      properties:
+        has_budget:
+          type: boolean
+          description: Whether the category had a budget for the month of the transaction.
+          example: true
+        limit:
+          $ref: '#/components/schemas/Money'
+        limit_minor:
+          type: integer
+          format: int64
+          description: The limit in minor units (kopecks).
+          example: 2500000
+        spent:
+          $ref: '#/components/schemas/Money'
+        spent_minor:
+          type: integer
+          format: int64
+          description: Spending after the write, in minor units (kopecks).
+          example: 1370125
+        usage_percent:
+          type: number
+          format: double
+          description: Share of the limit spent after the write, in percent.
+          example: 54.81
+        exceeded:
+          type: boolean
+          description: |
+            Spending is strictly above the limit. Always `false` right after a
+            successful write because the budget rule rejects an overflow.
+          example: false
+
+    CreateTransactionRequest:
+      type: object
+      description: |
+        Body of `POST /api/transactions`. `date` and `occurred_at` are aliases of
+        the same field — send either one; when both are present `date` wins.
+      required: [amount, category]
+      properties:
+        amount:
+          $ref: '#/components/schemas/MoneyInput'
+        category:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Category to book the amount into (trimmed, cannot contain control characters).
+          example: groceries
+        description:
+          type: string
+          maxLength: 255
+          description: Optional free-text note.
+          example: Weekly grocery run
+        date:
+          type: string
+          format: date
+          description: |
+            Day of the transaction as `YYYY-MM-DD`; defaults to today (UTC) when
+            omitted. RFC 3339 timestamps are truncated to their date.
+          example: '2025-03-14'
+        occurred_at:
+          type: string
+          format: date
+          description: |
+            Alias of `date`, kept for clients that speak the domain name. Ignored
+            when `date` is present.
+          example: '2025-03-14'
+        kind:
+          type: string
+          enum: [expense, income]
+          default: expense
+          description: |
+            Defaults to `expense`. Only expenses are checked against the budget.
+          example: expense
+        currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+          default: RUB
+          description: ISO-4217 currency code; upper-cased by the server.
+          example: RUB
+        source:
+          type: string
+          enum: [api, sheets, csv]
+          default: api
+          description: |
+            Origin of the record. Also accepts the aliases `google_sheets`,
+            `sheet` and `import`.
+          example: sheets
+
+    CreateTransactionResponse:
+      type: object
+      description: The stored transaction and the resulting state of its category budget.
+      required: [transaction, budget_status]
+      properties:
+        transaction:
+          $ref: '#/components/schemas/Transaction'
+        budget_status:
+          $ref: '#/components/schemas/BudgetStatus'
+
+    TransactionList:
+      type: object
+      description: One page of transactions plus the pagination that produced it.
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          description: Transactions of the page; empty when nothing matches.
+          items:
+            $ref: '#/components/schemas/Transaction'
+        total:
+          type: integer
+          format: int32
+          description: Number of transactions matching the filter (not the page size).
+          example: 128
+        limit:
+          type: integer
+          format: int32
+          description: Effective page size (the default 50 was applied when the request omitted `limit`).
+          example: 50
+        offset:
+          type: integer
+          format: int32
+          description: Effective offset.
+          example: 0
+
+    BulkRequest:
+      type: object
+      description: |
+        Body of `POST /api/transactions/bulk`. Every item is validated before any
+        write, so a malformed item fails the whole batch with `400`.
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: |
+            Transactions to create (1–500). The `source` of an item is ignored and
+            recorded as `api`.
+          items:
+            $ref: '#/components/schemas/CreateTransactionRequest'
+
+    BulkResponse:
+      type: object
+      description: Per-item outcome of a bulk request; the batch itself succeeded.
+      required: [total, accepted, rejected, items]
+      properties:
+        total:
+          type: integer
+          format: int32
+          description: Number of items in the request.
+          example: 2
+        accepted:
+          type: integer
+          format: int32
+          description: Number of items that were stored.
+          example: 1
+        rejected:
+          type: integer
+          format: int32
+          description: Number of items that were not stored.
+          example: 1
+        items:
+          type: array
+          description: One result per request item, in request order.
+          items:
+            $ref: '#/components/schemas/BulkItem'
+
+    BulkItem:
+      type: object
+      description: Result of one item of a bulk request.
+      required: [index, status]
+      properties:
+        index:
+          type: integer
+          format: int32
+          description: Zero-based index of the item in the request `items` array.
+          example: 0
+        status:
+          type: string
+          enum: [created, rejected]
+          description: |
+            `created` when the transaction was stored, `rejected` when it was not.
+          example: created
+        transaction:
+          allOf:
+            - $ref: '#/components/schemas/Transaction'
+          nullable: true
+          description: The stored transaction; present only when `status` is `created`.
+        budget_status:
+          allOf:
+            - $ref: '#/components/schemas/BudgetStatus'
+          nullable: true
+          description: |
+            State of the category budget after the write attempt. A rejected item
+            reports the zero value (`has_budget: false`, all amounts `0`) because
+            nothing was written.
+        code:
+          type: string
+          description: |
+            Machine readable reason of a rejection, for example `budget_exceeded`
+            or `validation_error`. Omitted when the item was accepted.
+          example: budget_exceeded
+        message:
+          type: string
+          description: Human readable reason of a rejection. Omitted when the item was accepted.
+          example: 'budget exceeded for category "transport": limit 8000.00, already spent 7900.00, requested 480.00'
+
+    ImportResponse:
+      type: object
+      description: |
+        Result of a CSV import. Invalid rows are reported instead of aborting the
+        import, so this response is `200` even when `failed` is greater than zero.
+      required: [total, imported, failed, dry_run, errors]
+      properties:
+        total:
+          type: integer
+          format: int32
+          description: Number of data rows parsed from the document (empty rows are skipped).
+          example: 3
+        imported:
+          type: integer
+          format: int32
+          description: Rows that were stored (or, with `dry_run`, that would be stored).
+          example: 2
+        failed:
+          type: integer
+          format: int32
+          description: Rows that were rejected (`total - imported`).
+          example: 1
+        dry_run:
+          type: boolean
+          description: Echoes the `dry_run` query parameter.
+          example: false
+        errors:
+          type: array
+          description: |
+            The rejected rows, at most the first 50; the counters report the real
+            totals.
+          items:
+            $ref: '#/components/schemas/ImportError'
+
+    ImportError:
+      type: object
+      description: One rejected CSV row.
+      required: [line, message, raw]
+      properties:
+        line:
+          type: integer
+          format: int32
+          description: 1-based line number of the rejected row in the document.
+          example: 4
+        message:
+          type: string
+          description: Why the row was rejected, for example a budget overflow.
+          example: 'budget exceeded for category "groceries": limit 2500.00, already spent 2450.00, requested 1250.75'
+        raw:
+          type: string
+          description: The rejected row rendered as comma-joined cells.
+          example: 2025-03-14,groceries,1250.75,Weekly grocery run,expense
+
+    CategoryReport:
+      type: object
+      description: |
+        One line of the report: spending of a category in the range compared with
+        the budgets that intersect it.
+      required:
+        - category
+        - spent
+        - spent_minor
+        - limit
+        - limit_minor
+        - remaining
+        - remaining_minor
+        - usage_percent
+        - exceeded
+        - transactions_count
+      properties:
+        category:
+          type: string
+          description: Category name.
+          example: groceries
+        spent:
+          $ref: '#/components/schemas/Money'
+        spent_minor:
+          type: integer
+          format: int64
+          description: Spending of the category in minor units (kopecks).
+          example: 1245050
+        limit:
+          $ref: '#/components/schemas/Money'
+        limit_minor:
+          type: integer
+          format: int64
+          description: Summed budget limit of the category, `0` when it has no budget.
+          example: 2500000
+        remaining:
+          $ref: '#/components/schemas/Money'
+        remaining_minor:
+          type: integer
+          format: int64
+          description: |
+            `limit_minor - spent_minor`; negative when the limit is exceeded and
+            `0` when the category has no budget.
+          example: 1254950
+        usage_percent:
+          type: number
+          format: double
+          description: Share of the limit spent, in percent; `0` when there is no limit.
+          example: 49.8
+        exceeded:
+          type: boolean
+          description: True when a limit exists and spending is strictly above it.
+          example: false
+        transactions_count:
+          type: integer
+          format: int32
+          description: Number of transactions of the category in the range.
+          example: 14
+
+    SummaryBudget:
+      type: object
+      description: |
+        Totals over all categories that have a budget in the reported range. A
+        category without a limit is not included, so `usage_percent` is the share
+        of the budgeted money that was spent.
+      required: [limit, limit_minor, spent, spent_minor, usage_percent]
+      properties:
+        limit:
+          $ref: '#/components/schemas/Money'
+        limit_minor:
+          type: integer
+          format: int64
+          description: Sum of the limits of all budgeted categories (all months in the range).
+          example: 8000000
+        spent:
+          $ref: '#/components/schemas/Money'
+        spent_minor:
+          type: integer
+          format: int64
+          description: Spending in the budgeted categories.
+          example: 4825075
+        usage_percent:
+          type: number
+          format: double
+          description: '`spent/limit*100`; `0` when there is no budget at all.'
+          example: 60.31
+
+    Summary:
+      type: object
+      description: |
+        Aggregated report of a date range, returned by `GET /api/reports/summary`.
+        `net` is `total_income - total_spent`.
+      required:
+        - from
+        - to
+        - currency
+        - total_spent
+        - total_spent_minor
+        - total_income
+        - total_income_minor
+        - net
+        - net_minor
+        - budget
+        - categories
+        - transactions_count
+        - cached
+      properties:
+        from:
+          type: string
+          format: date
+          description: First day of the reported range (echo of the `from` parameter).
+          example: '2025-03-01'
+        to:
+          type: string
+          format: date
+          description: Last day of the reported range (echo of the `to` parameter).
+          example: '2025-03-31'
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: Currency of the report.
+          example: RUB
+        total_spent:
+          $ref: '#/components/schemas/Money'
+        total_spent_minor:
+          type: integer
+          format: int64
+          description: Total expenses of the range in minor units (kopecks).
+          example: 4825075
+        total_income:
+          $ref: '#/components/schemas/Money'
+        total_income_minor:
+          type: integer
+          format: int64
+          description: Total incomes of the range in minor units (kopecks).
+          example: 8500000
+        net:
+          $ref: '#/components/schemas/Money'
+        net_minor:
+          type: integer
+          format: int64
+          description: '`total_income_minor - total_spent_minor`; negative for a deficit.'
+          example: 3674925
+        budget:
+          $ref: '#/components/schemas/SummaryBudget'
+        categories:
+          type: array
+          description: Per-category lines, sorted by `spent` descending.
+          items:
+            $ref: '#/components/schemas/CategoryReport'
+        transactions_count:
+          type: integer
+          format: int32
+          description: Number of transactions in the range.
+          example: 28
+        generated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            When the report was computed (UTC); omitted when unknown. A cache hit
+            returns the timestamp of the original computation.
+          example: '2025-03-14T09:20:00Z'
+        cached:
+          type: boolean
+          description: |
+            `true` when the report was served from Redis (`X-Cache: HIT`),
+            `false` when it was recomputed.
+          example: true
+
+    Error:
+      type: object
+      description: Body of the unified error envelope.
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: |
+            Machine readable code. `validation_error` and `invalid_json` are
+            produced by the gateway itself, `invalid_request` by endpoints with a
+            non-JSON body, `method_not_allowed` for a wrong HTTP method, and the
+            rest come from the services (`unauthorized`, `invalid_credentials`,
+            `not_found`, `already_exists`, `budget_exceeded`, `forbidden`,
+            `rate_limited`, `unavailable`, `timeout`, `canceled`,
+            `internal_error`).
+          example: validation_error
+        message:
+          type: string
+          description: Human readable explanation, safe to display to the end user.
+          example: 'amount: is required'
+        details:
+          type: object
+          nullable: true
+          additionalProperties:
+            type: string
+          description: |
+            Context of the failure — per-field validation messages or data about
+            the violated rule. Values are always strings. Omitted when empty.
+          example:
+            amount: is required
+
+    ErrorEnvelope:
+      type: object
+      description: |
+        The single error format of the API, used by every 4xx/5xx JSON response.
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/Error'
+
+    HealthResponse:
+      type: object
+      description: |
+        Body of `GET /health`. The same document is returned with `200` when all
+        dependencies are reachable and with `503` (and `status: degraded`) when
+        at least one is down.
+      required: [status, service, version, dependencies, time]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+          description: Overall readiness of the gateway.
+          example: ok
+        service:
+          type: string
+          description: Always `gateway`.
+          example: gateway
+        version:
+          type: string
+          description: Build version of the gateway.
+          example: 1.4.0
+        dependencies:
+          type: array
+          description: One entry per checked gRPC dependency, in check order.
+          items:
+            $ref: '#/components/schemas/HealthDependency'
+        time:
+          type: string
+          format: date-time
+          description: When the probe ran (UTC).
+          example: '2025-03-14T09:21:07.482Z'
+
+    HealthDependency:
+      type: object
+      description: Health of one gRPC dependency.
+      required: [name, status, latency_ms]
+      properties:
+        name:
+          type: string
+          enum: [ledger, auth]
+          description: Dependency name.
+          example: ledger
+        status:
+          type: string
+          enum: [ok, down]
+          description: Result of the ping.
+          example: ok
+        latency_ms:
+          type: number
+          format: double
+          description: Round-trip latency of the ping in milliseconds.
+          example: 3.42
+        error:
+          type: string
+          nullable: true
+          description: Transport error message; present only when `status` is `down`.
+          example: 'rpc error: code = Unavailable desc = connection refused'
+
+    PingResponse:
+      type: object
+      description: Body of `GET /ping`.
+      required: [status, service, version, time]
+      properties:
+        status:
+          type: string
+          description: Always `ok`.
+          example: ok
+        service:
+          type: string
+          description: Always `gateway`.
+          example: gateway
+        version:
+          type: string
+          description: Build version of the gateway.
+          example: 1.4.0
+        time:
+          type: string
+          format: date-time
+          description: Server time of the answer (UTC).
+          example: '2025-03-14T09:21:07.482Z'
