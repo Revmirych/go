@@ -38,8 +38,8 @@ test: ## run all unit and HTTP tests
 	$(GO) test ./...
 
 cover: ## run tests and write cover.out
-	$(GO) test ./... -coverprofile=cover.out -covermode=atomic
-	@$(GO) tool cover -func=cover.out | tail -n 1
+	$(GO) test ./... -coverprofile cover.out -covermode atomic
+	@$(GO) tool cover -func cover.out | tail -n 1
 
 race: ## run the test suite with the race detector (needs cgo)
 	$(GO) test -race ./...

@@ -477,12 +477,15 @@ docker compose exec ledger /app/ledger -healthcheck && echo "ledger is SERVING"
 
 ```bash
 go test ./...                          # unit + HTTP тесты
-go test ./... -coverprofile=cover.out   # coverage-профиль (cover.out в репозитории)
-go tool cover -func=cover.out | tail -1
+go test ./... -coverprofile cover.out   # coverage-профиль (cover.out в репозитории)
+go tool cover -func cover.out | tail -1
 go test -race ./...                    # требует cgo (gcc); в Docker:
 docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=1 golang:1.27-alpine \
   sh -c "apk add --no-cache gcc musl-dev && go test -race ./..."
 ```
+
+> В PowerShell пишите флаги через пробел (`-coverprofile cover.out`): версия 5.1
+> некорректно передаёт аргумент вида `-flag=value` нативным программам.
 
 Текущее состояние: `go test ./...` — зелёный, `go test -race ./...` — зелёный
 (гонок нет), суммарное покрытие по профилю — **38.0%**, при этом бизнес-логика
