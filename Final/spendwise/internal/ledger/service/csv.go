@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
@@ -394,9 +393,4 @@ func addImportError(report *domain.ImportReport, line int, err error, record []s
 			Raw:     strings.Join(record, ","),
 		})
 	}
-}
-
-// ImportSummaryLine renders a short human readable summary (used in logs).
-func ImportSummaryLine(r domain.ImportReport) string {
-	return strconv.Itoa(r.Imported) + " imported, " + strconv.Itoa(r.Failed) + " rejected"
 }

@@ -155,7 +155,8 @@ func (a *API) dispatch(r route) http.HandlerFunc {
 	}
 }
 
-// handlePing is the liveness probe required by the deployment checklist.
+// handlePing is the liveness probe used by docker compose and by the tunnel
+// checks; it answers 200 even when the downstream services are down.
 func (a *API) handlePing(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",

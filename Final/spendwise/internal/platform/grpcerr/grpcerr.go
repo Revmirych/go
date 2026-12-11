@@ -7,8 +7,6 @@
 package grpcerr
 
 import (
-	"fmt"
-
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -160,9 +158,4 @@ func IsNotFound(err error) bool {
 	}
 	st, ok := status.FromError(err)
 	return ok && st.Code() == codes.NotFound
-}
-
-// Wrap annotates an error with a message while keeping its kind.
-func Wrap(err error, format string, args ...any) error {
-	return fmt.Errorf(format+": %w", append(args, err)...)
 }

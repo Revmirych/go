@@ -71,10 +71,6 @@ type amountJSON struct {
 	AmountMinor int64 `json:"amount_minor"`
 }
 
-func newAmount(minor int64) amountJSON {
-	return amountJSON{Amount: FromMinor(minor), AmountMinor: minor}
-}
-
 // errorEnvelope is the single error format of the whole API.
 type errorEnvelope struct {
 	Error errorBody `json:"error"`
@@ -199,16 +195,6 @@ func (v *validationError) add(field, message string) {
 }
 
 func (v *validationError) empty() bool { return len(v.fields) == 0 }
-
-func (v *validationError) err() error {
-	if v.empty() {
-		return nil
-	}
-	for field, message := range v.fields {
-		return fmt.Errorf("%s: %s", field, message)
-	}
-	return nil
-}
 
 // details renders the field errors as the "details" object of the envelope.
 func (v *validationError) details() map[string]string {

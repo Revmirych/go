@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"fmt"
 	"time"
 )
 
@@ -67,9 +66,6 @@ func ParsePeriod(raw string) (time.Time, error) {
 	return t, nil
 }
 
-// NormalizePeriod truncates a time to the first day of its month (UTC).
-func NormalizePeriod(t time.Time) time.Time { return MonthStart(t) }
-
 // ValidateRange checks an inclusive from/to date range.
 func ValidateRange(from, to time.Time) error {
 	if from.IsZero() || to.IsZero() {
@@ -87,15 +83,4 @@ func ValidateRange(from, to time.Time) error {
 // DaysInclusive returns the number of calendar days between from and to.
 func DaysInclusive(from, to time.Time) int {
 	return int(to.Sub(from).Hours()/24) + 1
-}
-
-// DateRange labels an inclusive period.
-type DateRange struct {
-	From time.Time
-	To   time.Time
-}
-
-// String renders the range for logs.
-func (r DateRange) String() string {
-	return fmt.Sprintf("%s..%s", FormatDate(r.From), FormatDate(r.To))
 }

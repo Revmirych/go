@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -124,23 +123,6 @@ func NewTransaction(p NewTransactionParams) (Transaction, error) {
 		OccurredAt:  truncatedDate(occurred),
 		Source:      source,
 	}, nil
-}
-
-// Validate re-checks a persisted transaction.
-func (t Transaction) Validate() error {
-	if strings.TrimSpace(t.UserID) == "" {
-		return Validationf("user_id", "is required")
-	}
-	_, err := NewTransaction(NewTransactionParams{
-		Kind:        string(t.Kind),
-		AmountMinor: t.AmountMinor,
-		Currency:    t.Currency,
-		Category:    t.Category,
-		Description: t.Description,
-		OccurredAt:  t.OccurredAt,
-		Source:      string(t.Source),
-	})
-	return err
 }
 
 // Period returns the budget month of the transaction.
@@ -305,6 +287,3 @@ func truncatedDate(t time.Time) time.Time {
 	u := t.UTC()
 	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
 }
-
-// CategoryLabel renders a category for logs and error messages.
-func CategoryLabel(c string) string { return fmt.Sprintf("%q", c) }

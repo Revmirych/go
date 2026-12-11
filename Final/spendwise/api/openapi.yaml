@@ -88,9 +88,9 @@ info:
 
 servers:
   - url: http://localhost:8080
-    description: Local development gateway
+    description: Локальный запуск через docker compose
   - url: https://api.spendwise.example.com
-    description: Placeholder public deployment — replace with the real host
+    description: Публичный адрес для Google Таблиц (туннель ngrok или cloudflared)
 
 security:
   - bearerAuth: []

@@ -3,7 +3,6 @@ package httpapi
 import (
 	"net/http"
 	"strings"
-	"time"
 
 	ledgerv1 "github.com/spendwise/spendwise/gen/go/ledger/v1"
 )
@@ -161,6 +160,3 @@ func (a *API) handleDeleteBudget(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
-
-// budgetPeriodOf returns the month of a date, used by the report CSV.
-func budgetPeriodOf(t time.Time) string { return t.UTC().Format("2006-01") }
