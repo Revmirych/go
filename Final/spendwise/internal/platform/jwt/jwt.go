@@ -1,8 +1,8 @@
-// Package jwt issues and verifies the HS256 access tokens used by Spendwise.
+// Package jwt issues and verifies the HS256 access tokens.
 //
-// The very same settings (secret, issuer, TTL) are shared by the auth service
-// (issuer), the gateway (HTTP middleware) and the ledger (gRPC interceptor),
-// which is why the implementation lives in one place.
+// The auth service signs tokens, while the gateway (HTTP middleware) and the
+// ledger (gRPC interceptor) verify them, so the secret, issuer and TTL are read
+// from one configuration and handled by this package in all three binaries.
 package jwt
 
 import (

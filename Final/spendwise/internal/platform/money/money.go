@@ -1,9 +1,7 @@
-// Package money implements the decimal money format used by Spendwise.
-//
-// Amounts are stored and transported as integer minor units (kopecks) so that
-// no rounding error can ever appear in a financial report. This package is the
-// single implementation of the parsing/formatting rules; the ledger domain and
-// the HTTP gateway both use it.
+// Package money parses and formats amounts as integer minor units (kopecks),
+// so that no rounding error can appear in a financial report. The ledger domain
+// and the HTTP gateway share this package instead of each keeping its own copy
+// of the rules.
 package money
 
 import (
