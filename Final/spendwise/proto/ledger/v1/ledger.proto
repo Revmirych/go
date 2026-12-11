@@ -1,0 +1,263 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/spendwise/spendwise/gen/go/ledger/v1;ledgerv1";
+
+// LedgerService is the core business service of Spendwise. It owns
+// transactions, budgets, CSV import/export and report generation.
+// Every call must carry a JWT in the "authorization" gRPC metadata entry;
+// the server extracts the user id from it.
+service LedgerService {
+  // Ping is a dependency-free liveness probe.
+  rpc Ping(PingRequest) returns (PingResponse);
+
+  // CreateBudget creates or updates (upsert by category + period) a budget.
+  rpc CreateBudget(CreateBudgetRequest) returns (CreateBudgetResponse);
+
+  // ListBudgets returns budgets for the given period.
+  rpc ListBudgets(ListBudgetsRequest) returns (ListBudgetsResponse);
+
+  // DeleteBudget removes a budget by category and period.
+  rpc DeleteBudget(DeleteBudgetRequest) returns (DeleteBudgetResponse);
+
+  // CreateTransaction stores an expense/income after the budget rule check.
+  rpc CreateTransaction(CreateTransactionRequest) returns (CreateTransactionResponse);
+
+  // BulkCreateTransactions stores many transactions concurrently using a
+  // worker pool and reports a per-item result.
+  rpc BulkCreateTransactions(BulkCreateTransactionsRequest) returns (BulkCreateTransactionsResponse);
+
+  // ListTransactions returns a paginated transaction list.
+  rpc ListTransactions(ListTransactionsRequest) returns (ListTransactionsResponse);
+
+  // ImportTransactionsCSV imports transactions from a CSV document and
+  // returns a detailed per-line error report.
+  rpc ImportTransactionsCSV(ImportTransactionsCSVRequest) returns (ImportTransactionsCSVResponse);
+
+  // ExportTransactionsCSV renders transactions as a CSV document.
+  rpc ExportTransactionsCSV(ExportTransactionsCSVRequest) returns (ExportTransactionsCSVResponse);
+
+  // GetSummary returns the aggregated report for a period. Results are
+  // cached in Redis, "refresh" forces recomputation.
+  rpc GetSummary(GetSummaryRequest) returns (GetSummaryResponse);
+}
+
+message PingRequest {}
+
+message PingResponse {
+  string status = 1;
+  string service = 2;
+  string version = 3;
+  google.protobuf.Timestamp server_time = 4;
+}
+
+// Budget is a monthly limit for a spending category.
+message Budget {
+  string id = 1;
+  string category = 2;
+  // period is "YYYY-MM" (the calendar month the limit applies to).
+  string period = 3;
+  int64 limit_minor = 4;
+  string currency = 5;
+  int64 spent_minor = 6;
+  double usage_percent = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message CreateBudgetRequest {
+  string category = 1;
+  // period is "YYYY-MM"; empty means the current month.
+  string period = 2;
+  int64 limit_minor = 3;
+  string currency = 4;
+}
+
+message CreateBudgetResponse {
+  Budget budget = 1;
+  // created is true when the budget did not exist before (HTTP 201),
+  // false when an existing budget was updated by the upsert (HTTP 200).
+  bool created = 2;
+}
+
+message ListBudgetsRequest {
+  // period is "YYYY-MM"; empty means the current month.
+  string period = 1;
+}
+
+message ListBudgetsResponse {
+  repeated Budget items = 1;
+}
+
+message DeleteBudgetRequest {
+  string category = 1;
+  string period = 2;
+}
+
+message DeleteBudgetResponse {
+  bool deleted = 1;
+}
+
+// Transaction is a single money movement.
+message Transaction {
+  string id = 1;
+  // kind is "expense" or "income".
+  string kind = 2;
+  // amount_minor is the amount in minor units (kopecks), always positive.
+  int64 amount_minor = 3;
+  string currency = 4;
+  string category = 5;
+  string description = 6;
+  // occurred_at is a calendar date formatted as "YYYY-MM-DD".
+  string occurred_at = 7;
+  // source is one of "api", "sheets", "csv".
+  string source = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message BudgetStatus {
+  bool has_budget = 1;
+  int64 limit_minor = 2;
+  int64 spent_minor = 3;
+  double usage_percent = 4;
+  bool exceeded = 5;
+}
+
+message CreateTransactionRequest {
+  string kind = 1;
+  int64 amount_minor = 2;
+  string currency = 3;
+  string category = 4;
+  string description = 5;
+  // occurred_at is "YYYY-MM-DD"; empty means today.
+  string occurred_at = 6;
+  string source = 7;
+}
+
+message CreateTransactionResponse {
+  Transaction transaction = 1;
+  BudgetStatus budget_status = 2;
+}
+
+message TransactionInput {
+  string kind = 1;
+  int64 amount_minor = 2;
+  string currency = 3;
+  string category = 4;
+  string description = 5;
+  string occurred_at = 6;
+}
+
+message BulkCreateTransactionsRequest {
+  repeated TransactionInput items = 1;
+}
+
+message BulkItemResult {
+  int32 index = 1;
+  // status is "created" or "rejected".
+  string status = 2;
+  Transaction transaction = 3;
+  BudgetStatus budget_status = 4;
+  // error_code and error_message are filled for rejected items.
+  string error_code = 5;
+  string error_message = 6;
+}
+
+message BulkCreateTransactionsResponse {
+  int32 total = 1;
+  int32 accepted = 2;
+  int32 rejected = 3;
+  repeated BulkItemResult items = 4;
+}
+
+message ListTransactionsRequest {
+  // from_date/to_date are inclusive calendar dates "YYYY-MM-DD".
+  string from_date = 1;
+  string to_date = 2;
+  string category = 3;
+  string kind = 4;
+  int32 limit = 5;
+  int32 offset = 6;
+}
+
+message ListTransactionsResponse {
+  repeated Transaction items = 1;
+  int32 total = 2;
+  int32 limit = 3;
+  int32 offset = 4;
+}
+
+message ImportTransactionsCSVRequest {
+  bytes csv_data = 1;
+  // dry_run validates the document without writing anything.
+  bool dry_run = 2;
+}
+
+message ImportError {
+  int32 line = 1;
+  string message = 2;
+  string raw = 3;
+}
+
+message ImportTransactionsCSVResponse {
+  int32 total = 1;
+  int32 imported = 2;
+  int32 failed = 3;
+  repeated ImportError errors = 4;
+  bool dry_run = 5;
+}
+
+message ExportTransactionsCSVRequest {
+  string from_date = 1;
+  string to_date = 2;
+  string category = 3;
+  string kind = 4;
+}
+
+message ExportTransactionsCSVResponse {
+  bytes csv_data = 1;
+  string filename = 2;
+  int32 rows = 3;
+}
+
+message CategoryReport {
+  string category = 1;
+  int64 spent_minor = 2;
+  // limit_minor is the sum of budgets of this category over the period.
+  int64 limit_minor = 3;
+  int64 remaining_minor = 4;
+  double usage_percent = 5;
+  bool exceeded = 6;
+  int32 transactions_count = 7;
+}
+
+message Summary {
+  string from_date = 1;
+  string to_date = 2;
+  string currency = 3;
+  int64 total_spent_minor = 4;
+  int64 total_income_minor = 5;
+  int64 net_minor = 6;
+  int64 budget_limit_minor = 7;
+  int64 budget_spent_minor = 8;
+  double budget_usage_percent = 9;
+  repeated CategoryReport categories = 10;
+  google.protobuf.Timestamp generated_at = 11;
+  int32 transactions_count = 12;
+}
+
+message GetSummaryRequest {
+  string from_date = 1;
+  string to_date = 2;
+  // refresh bypasses the Redis cache and recomputes the report.
+  bool refresh = 3;
+}
+
+message GetSummaryResponse {
+  Summary summary = 1;
+  // cached reports whether the result came from the Redis cache.
+  bool cached = 2;
+}

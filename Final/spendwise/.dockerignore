@@ -1,0 +1,14 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+README.md
+cover.out
+coverage.html
+demo-export.csv
+scripts/
+docs/
+gsheet/
+.env
+.env.example

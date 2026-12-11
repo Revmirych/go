@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package auth.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/spendwise/spendwise/gen/go/auth/v1;authv1";
+
+// AuthService owns user accounts and JWT issuance.
+service AuthService {
+  // Register creates a new user account.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+
+  // Login verifies the credentials and issues a JWT access token.
+  rpc Login(LoginRequest) returns (LoginResponse);
+
+  // GetUser returns a user profile by id.
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+
+  // ValidateToken verifies a JWT and returns the identity it carries.
+  rpc ValidateToken(ValidateTokenRequest) returns (ValidateTokenResponse);
+
+  // Ping is a dependency-free liveness probe.
+  rpc Ping(PingRequest) returns (PingResponse);
+}
+
+message User {
+  string id = 1;
+  string email = 2;
+  string name = 3;
+  google.protobuf.Timestamp created_at = 4;
+}
+
+message RegisterRequest {
+  string email = 1;
+  string password = 2;
+  string name = 3;
+}
+
+message RegisterResponse {
+  User user = 1;
+}
+
+message LoginRequest {
+  string email = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  string access_token = 1;
+  string token_type = 2;
+  int64 expires_in_seconds = 3;
+  User user = 4;
+}
+
+message GetUserRequest {
+  string user_id = 1;
+}
+
+message GetUserResponse {
+  User user = 1;
+}
+
+message ValidateTokenRequest {
+  string token = 1;
+}
+
+message ValidateTokenResponse {
+  bool valid = 1;
+  string user_id = 2;
+  string email = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message PingRequest {}
+
+message PingResponse {
+  string status = 1;
+  string service = 2;
+  string version = 3;
+  google.protobuf.Timestamp server_time = 4;
+}

@@ -1,0 +1,26 @@
+# Binaries and build artefacts
+/bin/
+/build/
+*.exe
+*.test
+*.out
+coverage.html
+# The coverage profile is a deliverable of the assignment, keep it.
+!cover.out
+
+# Local configuration and secrets
+.env
+.env.local
+*.local.env
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local toolchain and scratch files
+.tools/
+demo-export.csv
+tmp/
