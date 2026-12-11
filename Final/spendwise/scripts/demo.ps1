@@ -8,10 +8,17 @@
 [CmdletBinding()]
 param(
     [string]$BaseUrl = "http://localhost:8080",
-    [string]$Email = "demo@spendwise.local",
+    # A unique user per run keeps the numbers reproducible; pass -Email
+    # demo@spendwise.local to reuse a fixed account (the Google Sheets demo
+    # uses that one).
+    [string]$Email = "",
     [string]$Password = "demo-password-123",
     [string]$Month = (Get-Date -Format "yyyy-MM")
 )
+
+if ([string]::IsNullOrWhiteSpace($Email)) {
+    $Email = "demo+$(Get-Date -Format 'yyyyMMddHHmmss')@spendwise.local"
+}
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -43,7 +50,10 @@ function Api {
     try {
         if ($null -ne $Body) {
             $json = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 6 -Compress }
-            $response = Invoke-WebRequest -Uri $url -Method $Method -Headers $headers -Body $json -UseBasicParsing
+            # Send UTF-8 bytes explicitly: PowerShell 5.1 would otherwise encode
+            # a string body with the ANSI code page and corrupt Cyrillic names.
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+            $response = Invoke-WebRequest -Uri $url -Method $Method -Headers $headers -Body $bytes -UseBasicParsing
         }
         else {
             $response = Invoke-WebRequest -Uri $url -Method $Method -Headers $headers -UseBasicParsing
@@ -57,8 +67,19 @@ function Api {
     catch [System.Net.WebException] {
         $webResponse = $_.Exception.Response
         if ($null -eq $webResponse) { throw }
-        $reader = New-Object System.IO.StreamReader($webResponse.GetResponseStream())
-        $content = $reader.ReadToEnd()
+
+        # PowerShell 5.1 may already have consumed the error body; the parsed
+        # text is then available in ErrorDetails, the raw stream otherwise.
+        $content = $_.ErrorDetails.Message
+        if ([string]::IsNullOrEmpty($content)) {
+            $stream = $webResponse.GetResponseStream()
+            if ($null -ne $stream) {
+                $reader = New-Object System.IO.StreamReader($stream)
+                $content = $reader.ReadToEnd()
+                $reader.Dispose()
+            }
+        }
+
         $status = [int]$webResponse.StatusCode
         $responseHeaders = @{}
         foreach ($key in $webResponse.Headers.AllKeys) { $responseHeaders[$key] = $webResponse.Headers[$key] }

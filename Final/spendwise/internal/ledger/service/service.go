@@ -284,7 +284,7 @@ func (s *Service) Summary(ctx context.Context, userID, fromRaw, toRaw string, re
 	} else {
 		s.log.Info("report cached",
 			slog.String("user_id", userID),
-			slog.Duration("ttl", s.cacheTTL),
+			slog.Int64("ttl_seconds", int64(s.cacheTTL.Seconds())),
 		)
 	}
 	return summary, false, nil

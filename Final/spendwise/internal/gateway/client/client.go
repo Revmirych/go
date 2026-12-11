@@ -124,7 +124,7 @@ func loggingInterceptor(log *slog.Logger, timeout time.Duration) grpc.UnaryClien
 		err := invoker(ctx, method, req, reply, cc, opts...)
 		attrs := []any{
 			slog.String("method", method),
-			slog.Duration("duration", time.Since(start)),
+			slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000.0),
 		}
 		if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get("authorization")) > 0 {
 			attrs = append(attrs, slog.Bool("authenticated", true))

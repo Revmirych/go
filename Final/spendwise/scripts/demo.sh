@@ -8,7 +8,9 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"
-EMAIL="${EMAIL:-demo@spendwise.local}"
+# A unique user per run keeps the numbers reproducible: the scenario expects an
+# empty month. Reuse a fixed account with EMAIL=demo@spendwise.local.
+EMAIL="${EMAIL:-demo+$(date +%s)@spendwise.local}"
 PASSWORD="${PASSWORD:-demo-password-123}"
 MONTH="${MONTH:-$(date +%Y-%m)}"
 FROM="${FROM:-${MONTH}-01}"
