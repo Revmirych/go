@@ -12,6 +12,13 @@ UI-слой Spendwise для Google Таблиц: таблица выступа�
 | `gsheet/README.md` | эта инструкция |
 | `docs/google-sheets-demo.md` | прогон сценария в таблице с фактическими результатами |
 
+Готовая таблица с результатами прогона:
+https://docs.google.com/spreadsheets/d/11cBCQsN_WfDmdUbL_XiybcWCcyFQzKExohqj4YIh3as/edit
+(доступ «читатель»). Если нужна своя копия — проще не копировать её, а
+импортировать шаблон `gsheet/spendwise-demo.xlsx` (Файл → Импорт → Заменить
+лист), а затем привязать скрипт по шагам ниже: в шаблоне уже заполнены листы
+`Transactions`, `Budgets`, `Report` и `CSV Export`.
+
 ## Что делает интеграция
 
 | Пункт меню | Запрос к API | Результат в таблице |

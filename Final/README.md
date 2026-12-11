@@ -141,3 +141,12 @@ CSV-импорт или продвинутый bulk-импорт — макси�
 
 реализован импорт CSV-транзакций (валидация, отчёт об ошибках) или конкурентный /api/transactions/bulk (worker-pool без гонок под -race, корректная отмена через context) со сводкой результата.
 Подготовьте решение к 15 декабря 23:59
+
+## Выполненная работа
+
+- Проект: [spendwise/](spendwise/) — код по микросервисам (`gateway`, `ledger`, `auth`),
+  OpenAPI-спецификация, миграции, `docker-compose.yml`, отчёт в `README.md`.
+- Пример Google Таблицы: [Spendwise — демонстрация](https://docs.google.com/spreadsheets/d/11cBCQsN_WfDmdUbL_XiybcWCcyFQzKExohqj4YIh3as/edit)
+  (доступ «читатель»; листы Transactions, Budgets, Report, CSV Export).
+- Сценарий прогона в таблице: [spendwise/docs/google-sheets-demo.md](spendwise/docs/google-sheets-demo.md).
+
